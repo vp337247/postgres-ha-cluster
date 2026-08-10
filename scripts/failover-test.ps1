@@ -5,6 +5,7 @@
 $GrafanaUrl = "http://localhost:3000/api/annotations"
 $PostgresUser = "postgres"
 $PostgresDb = "postgres"
+$MaxTimeoutSeconds = 60
 
 Write-Host "======================================================================" -ForegroundColor Cyan
 Write-Host "          PostgreSQL HA Cluster Automated Failover Simulation          " -ForegroundColor Cyan
@@ -19,7 +20,7 @@ $Ports = @{ "patroni-node1" = 8001; "patroni-node2" = 8002; "patroni-node3" = 80
 foreach ($node in $Nodes) {
     $port = $Ports[$node]
     try {
-        $resp = Invoke-RestMethod -Uri "http://localhost:${port}/patroni" -ErrorAction SilentlyContinue
+        $resp = Invoke-RestMethod -Uri "http://localhost:${port}/patroni" -TimeoutSec 2 -ErrorAction SilentlyContinue
         if ($resp.role -eq "master" -or $resp.role -eq "primary") {
             $PrimaryNode = $node
             break
@@ -55,7 +56,7 @@ try {
     $Headers = @{
         Authorization = "Basic " + [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("admin:admin"))
     }
-    Invoke-RestMethod -Uri $GrafanaUrl -Method Post -Headers $Headers -ContentType "application/json" -Body $Body | Out-Null
+    Invoke-RestMethod -Uri $GrafanaUrl -Method Post -Headers $Headers -ContentType "application/json" -Body $Body -TimeoutSec 2 | Out-Null
     Write-Host "  -> Grafana annotation created successfully." -ForegroundColor Green
 } catch {
     Write-Host "  -> (Grafana annotation skipped or pending)" -ForegroundColor Gray
@@ -66,20 +67,27 @@ Write-Host "[4/6] Killing primary container ($PrimaryNode)..." -ForegroundColor 
 $StartTime = Get-Date
 docker kill $PrimaryNode | Out-Null
 
-# Step 5: Poll for new leader election
-Write-Host "[5/6] Polling HAProxy / Patroni for new leader election..." -ForegroundColor Yellow
+# Step 5: Poll for new leader election with strict timeout cutoff
+Write-Host "[5/6] Polling HAProxy / Patroni for new leader election (Max timeout: ${MaxTimeoutSeconds}s)..." -ForegroundColor Yellow
 $NewPrimary = ""
 $Elapsed = 0
 
-for ($i = 0; $i -lt 60; $i++) {
-    Start-Sleep -Seconds 1
+while ($true) {
     $Elapsed = [math]::Round(((Get-Date) - $StartTime).TotalSeconds)
-    
+
+    if ($Elapsed -ge $MaxTimeoutSeconds) {
+        Write-Host ""
+        Write-Host "======================================================================" -ForegroundColor Red
+        Write-Host "  FAILOVER FAILED — no healthy nodes elected within ${MaxTimeoutSeconds} seconds!" -ForegroundColor Red
+        Write-Host "======================================================================" -ForegroundColor Red
+        exit 1
+    }
+
     foreach ($node in $Nodes) {
         if ($node -eq $PrimaryNode) { continue }
         $port = $Ports[$node]
         try {
-            $resp = Invoke-RestMethod -Uri "http://localhost:${port}/patroni" -ErrorAction SilentlyContinue
+            $resp = Invoke-RestMethod -Uri "http://localhost:${port}/patroni" -TimeoutSec 2 -ErrorAction SilentlyContinue
             if ($resp.role -eq "master" -or $resp.role -eq "primary") {
                 $test = docker exec -i $node psql -U $PostgresUser -d $PostgresDb -c "SELECT 1;" 2>$null
                 if ($LASTEXITCODE -eq 0) {
@@ -89,13 +97,11 @@ for ($i = 0; $i -lt 60; $i++) {
             }
         } catch {}
     }
-    if ($NewPrimary) { break }
-    Write-Host "  -> Polling... T+${Elapsed}s (waiting for election & write availability)" -ForegroundColor Gray
-}
 
-if (-not $NewPrimary) {
-    Write-Host "ERROR: Failover timed out after 60s!" -ForegroundColor Red
-    exit 1
+    if ($NewPrimary) { break }
+
+    Write-Host "  -> Polling... T+${Elapsed}s (waiting for election & write availability)" -ForegroundColor Gray
+    Start-Sleep -Seconds 1
 }
 
 Write-Host "  -> NEW LEADER PROMOTED & SERVING WRITES: $NewPrimary in ${Elapsed} seconds!" -ForegroundColor Green

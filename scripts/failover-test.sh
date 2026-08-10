@@ -10,6 +10,7 @@ PGBOUNCER_HOST="localhost"
 PGBOUNCER_PORT="6432"
 POSTGRES_USER="postgres"
 POSTGRES_DB="postgres"
+MAX_TIMEOUT=60
 
 echo "======================================================================"
 echo "          PostgreSQL HA Cluster Automated Failover Simulation          "
@@ -26,7 +27,7 @@ for node in patroni-node1 patroni-node2 patroni-node3; do
         patroni-node3) port=8003 ;;
     esac
     
-    role=$(curl -s "http://localhost:${port}/patroni" | jq -r '.role // empty' 2>/dev/null || true)
+    role=$(curl -s --max-time 2 "http://localhost:${port}/patroni" | jq -r '.role // empty' 2>/dev/null || true)
     if [ "$role" = "master" ] || [ "$role" = "primary" ]; then
         PRIMARY_NODE=$node
         break
@@ -55,7 +56,7 @@ echo "  -> Successfully committed row: '${TEST_VALUE}'"
 
 # Step 3: Push Grafana annotation for visual dashboard timeline tracking
 echo "[3/6] Sending Grafana visual failover annotation marker..."
-curl -s -X POST "${GRAFANA_URL}" \
+curl -s --max-time 2 -X POST "${GRAFANA_URL}" \
     -H "Content-Type: application/json" \
     -u "admin:admin" \
     -d "{\"text\":\"FAILOVER TEST: Primary ${PRIMARY_NODE} killed\",\"tags\":[\"failover\"],\"dashboardUID\":\"postgres-ha-dash\"}" > /dev/null || true
@@ -66,16 +67,22 @@ echo "[4/6] Killing primary container (${PRIMARY_NODE})..."
 START_TIME=$(date +%s)
 docker kill ${PRIMARY_NODE} > /dev/null
 
-echo "[5/6] Polling HAProxy / Patroni for new leader election..."
+echo "[5/6] Polling HAProxy / Patroni for new leader election (Max timeout: ${MAX_TIMEOUT}s)..."
 NEW_PRIMARY=""
 ELAPSED=0
 
-while [ $ELAPSED -lt 60 ]; do
-    sleep 1
+while true; do
     CURRENT_TIME=$(date +%s)
     ELAPSED=$((CURRENT_TIME - START_TIME))
 
-    # Check which node responds as master/primary
+    if [ $ELAPSED -ge $MAX_TIMEOUT ]; then
+        echo ""
+        echo "======================================================================"
+        echo "  FAILOVER FAILED — no healthy nodes elected within ${MAX_TIMEOUT} seconds!"
+        echo "======================================================================"
+        exit 1
+    fi
+
     for node in patroni-node1 patroni-node2 patroni-node3; do
         if [ "$node" = "$PRIMARY_NODE" ]; then
             continue
@@ -88,9 +95,8 @@ while [ $ELAPSED -lt 60 ]; do
             patroni-node3) port=8003 ;;
         esac
 
-        role=$(curl -s "http://localhost:${port}/patroni" | jq -r '.role // empty' 2>/dev/null || true)
+        role=$(curl -s --max-time 2 "http://localhost:${port}/patroni" | jq -r '.role // empty' 2>/dev/null || true)
         if [ "$role" = "master" ] || [ "$role" = "primary" ]; then
-            # Test write ability on candidate node
             if docker exec -i ${node} psql -U ${POSTGRES_USER} -d ${POSTGRES_DB} -c "SELECT 1;" > /dev/null 2>&1; then
                 NEW_PRIMARY=$node
                 break 2
@@ -99,12 +105,8 @@ while [ $ELAPSED -lt 60 ]; do
     done
     
     echo "  -> Polling... T+${ELAPSED}s (waiting for election & write availability)"
+    sleep 1
 done
-
-if [ -z "$NEW_PRIMARY" ]; then
-    echo "ERROR: Failover timed out after 60 seconds without electing a new leader!"
-    exit 1
-fi
 
 FAILOVER_DURATION=$ELAPSED
 echo "  -> NEW LEADER PROMOTED & SERVING WRITES: ${NEW_PRIMARY} in ${FAILOVER_DURATION} seconds!"

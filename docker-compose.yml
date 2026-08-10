@@ -1,0 +1,162 @@
+services:
+  # =============================================================================
+  # Distributed Consensus Store (DCS) - Consul
+  # =============================================================================
+  consul:
+    image: consul:1.15
+    container_name: consul
+    hostname: consul
+    command: agent -dev -client=0.0.0.0
+    ports:
+      - "8500:8500"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8500/v1/status/leader"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # =============================================================================
+  # Patroni PostgreSQL Nodes (3-node HA cluster)
+  # =============================================================================
+  patroni-node1:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.patroni
+    container_name: patroni-node1
+    hostname: patroni-node1
+    command: /etc/patroni/patroni.yml
+    volumes:
+      - ./config/patroni-node1.yml:/etc/patroni/patroni.yml:ro
+    ports:
+      - "8001:8008"
+      - "5431:5432"
+    depends_on:
+      consul:
+        condition: service_healthy
+
+  patroni-node2:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.patroni
+    container_name: patroni-node2
+    hostname: patroni-node2
+    command: /etc/patroni/patroni.yml
+    volumes:
+      - ./config/patroni-node2.yml:/etc/patroni/patroni.yml:ro
+    ports:
+      - "8002:8008"
+      - "5432:5432"
+    depends_on:
+      consul:
+        condition: service_healthy
+
+  patroni-node3:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.patroni
+    container_name: patroni-node3
+    hostname: patroni-node3
+    command: /etc/patroni/patroni.yml
+    volumes:
+      - ./config/patroni-node3.yml:/etc/patroni/patroni.yml:ro
+    ports:
+      - "8003:8008"
+      - "5433:5432"
+    depends_on:
+      consul:
+        condition: service_healthy
+
+  # =============================================================================
+  # Load Balancing & Health-Checked Router - HAProxy
+  # =============================================================================
+  haproxy:
+    image: haproxy:2.8-alpine
+    container_name: haproxy
+    hostname: haproxy
+    volumes:
+      - ./config/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "5000:5000"   # Primary Write Port
+      - "5001:5001"   # Replica Read Port
+      - "8404:8404"   # Stats & Prometheus Exporter
+    depends_on:
+      - patroni-node1
+      - patroni-node2
+      - patroni-node3
+
+  # =============================================================================
+  # Connection Pooler - PgBouncer
+  # =============================================================================
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    container_name: pgbouncer
+    hostname: pgbouncer
+    volumes:
+      - ./config/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./config/userlist.txt:/etc/pgbouncer/userlist.txt:ro
+    ports:
+      - "6432:6432"
+    depends_on:
+      - haproxy
+
+  # =============================================================================
+  # PostgreSQL Prometheus Exporters
+  # =============================================================================
+  postgres-exporter-node1:
+    image: prometheuscommunity/postgres-exporter:v0.12.0
+    container_name: postgres-exporter-node1
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres_password@patroni-node1:5432/postgres?sslmode=disable"
+    depends_on:
+      - patroni-node1
+
+  postgres-exporter-node2:
+    image: prometheuscommunity/postgres-exporter:v0.12.0
+    container_name: postgres-exporter-node2
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres_password@patroni-node2:5432/postgres?sslmode=disable"
+    depends_on:
+      - patroni-node2
+
+  postgres-exporter-node3:
+    image: prometheuscommunity/postgres-exporter:v0.12.0
+    container_name: postgres-exporter-node3
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres_password@patroni-node3:5432/postgres?sslmode=disable"
+    depends_on:
+      - patroni-node3
+
+  # =============================================================================
+  # Monitoring & Metrics Collection - Prometheus
+  # =============================================================================
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: prometheus
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - patroni-node1
+      - patroni-node2
+      - patroni-node3
+      - haproxy
+
+  # =============================================================================
+  # Visualization & Dashboard - Grafana
+  # =============================================================================
+  grafana:
+    image: grafana/grafana:10.0.0
+    container_name: grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./config/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./config/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus

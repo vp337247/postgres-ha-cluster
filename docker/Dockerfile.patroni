@@ -1,0 +1,33 @@
+FROM postgres:15-bookworm
+
+# Install Python 3, pip, Consul client dependencies, and diagnostic utilities
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-pip \
+    python3-psycopg2 \
+    python3-yaml \
+    curl \
+    jq \
+    iproute2 \
+    netcat-openbsd \
+    procps \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Patroni with Consul support
+RUN pip3 install --no-cache-dir --break-system-packages "patroni[consul]==3.2.1"
+
+# Copy entrypoint script
+COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+# Create directory for Patroni data and set permissions for postgres user
+RUN mkdir -p /var/lib/postgresql/data/patroni /etc/patroni && \
+    chown -R postgres:postgres /var/lib/postgresql /etc/patroni
+
+WORKDIR /var/lib/postgresql
+
+# Expose Patroni REST API (8008) and PostgreSQL (5432)
+EXPOSE 8008 5432
+
+USER postgres
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
